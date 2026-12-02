@@ -2730,26 +2730,12 @@ protected:
     template <typename Vmm>
     void downconvert_to_dst_dt(const Vmm &input, data_type_t dst_dt) {
         using Vmm_lower_t = typename vreg_traits_t<Vmm>::Vmm_lower_t;
-        constexpr bool is_zmm = std::is_same<Vmm, Xbyak::Zmm>::value;
         switch (dst_dt) {
             case data_type::bf16:
-                if (is_zmm) {
-                    vcvtneps2bf16(Ymm(input.getIdx()), input);
-                } else {
-                    assert(is_superset(conf_->isa, avx512_core_bf16)
-                            || is_superset(conf_->isa, avx2_vnni_2));
-                    vcvtneps2bf16(Xmm(input.getIdx()), input,
-                            is_superset(conf_->isa, avx512_core_bf16)
-                                    ? Xbyak::EvexEncoding
-                                    : Xbyak::VexEncoding);
-                }
+                vcvtneps2bf16(Ymm(input.getIdx()), input);
                 break;
             case data_type::f16:
-                if (is_zmm) {
-                    vcvtps2phx(Vmm_lower_t(input.getIdx()), input);
-                } else {
-                    vcvtps2ph(Xmm(input.getIdx()), input, _op_mxcsr);
-                }
+                vcvtps2phx(Vmm_lower_t(input.getIdx()), input);
                 break;
             case data_type::f32:
                 // f32 is already in the correct format
@@ -2759,25 +2745,10 @@ protected:
         }
     }
 
-    /**
-    * @brief Converts two registers of F32 values to the specified destination
-    *        data type and packs the results into reg1:
-    *        lower half - converted reg1, upper half - converted reg2.
-    *
-    * @tparam Vmm Vector register type (Zmm, Ymm)
-    */
     template <typename Vmm>
     void downconvert_to_dst_dt(
             const Vmm &reg1, const Vmm &reg2, data_type_t dst_dt) {
         using Vmm_lower_t = typename vreg_traits_t<Vmm>::Vmm_lower_t;
-        constexpr bool is_zmm = std::is_same<Vmm, Xbyak::Zmm>::value;
-        if (!is_zmm && one_of(dst_dt, data_type::bf16, data_type::f16)) {
-            downconvert_to_dst_dt(reg1, dst_dt);
-            downconvert_to_dst_dt(reg2, dst_dt);
-            vinserti128(Ymm(reg1.getIdx()), Ymm(reg1.getIdx()),
-                    Xmm(reg2.getIdx()), 1);
-            return;
-        }
         switch (dst_dt) {
             case data_type::bf16: vcvtne2ps2bf16(reg1, reg2, reg1); break;
             case data_type::f16: {
@@ -2785,7 +2756,7 @@ protected:
                 const auto src_vmm_lower1 = Vmm_lower_t(reg2.getIdx());
                 vcvtps2phx(src_vmm_lower0, reg1);
                 vcvtps2phx(src_vmm_lower1, reg2);
-                copy_half_reg(Zmm(reg1.getIdx()), Ymm(src_vmm_lower1.getIdx()));
+                copy_half_reg(reg1, src_vmm_lower1);
                 break;
             }
             case data_type::f32:
@@ -2798,7 +2769,7 @@ protected:
 
     /**
     * @brief AVX2 helper: loads up to 16 contiguous F32 values from
-    *        ptr[reg + offset] and down-converts them to 16 bf16/f16 values
+    *        ptr[reg + offset] and down-converts them to 16 bf16 values
     *        packed into a single Ymm.
     *        A Ymm holds only 8 F32 values, so data is loaded in two halves.
     *        Elements beyond `nelems` are set to zero.
@@ -2806,13 +2777,11 @@ protected:
     * @param dst Destination register
     * @param tmp Temporary register
     * @param nelems Number of valid F32 elements to load
-    * @param dst_dt Destination data type
     */
     void load_f32_and_downcvt_ymm(const Ymm &dst, const Ymm &tmp,
-            const Xbyak::Reg64 &reg, int64_t offset, int nelems,
-            data_type_t dst_dt) {
+            const Xbyak::Reg64 &reg, int64_t offset, int nelems) {
         assert(nelems >= 0 && nelems <= 16);
-        assert(one_of(dst_dt, data_type::bf16, data_type::f16));
+        assert(is_superset(conf_->isa, avx2_vnni_2));
         constexpr int half_elems = 8;
         constexpr int f32_sz = static_cast<int>(sizeof(float));
         auto load_half = [&](const Ymm &vmm, int64_t off, int n) {
@@ -2825,7 +2794,9 @@ protected:
         };
         load_half(dst, offset, nstl::min(nelems, half_elems));
         load_half(tmp, offset + half_elems * f32_sz, nelems - half_elems);
-        downconvert_to_dst_dt(dst, tmp, dst_dt);
+        vcvtneps2bf16(Xmm(dst.getIdx()), dst, Xbyak::VexEncoding);
+        vcvtneps2bf16(Xmm(tmp.getIdx()), tmp, Xbyak::VexEncoding);
+        vinserti128(dst, dst, Xmm(tmp.getIdx()), 1);
     }
 
     /**
@@ -4128,13 +4099,10 @@ void jit_brgemm_matmul_copy_b_bf16_t<Vmm>::copy_2x32(
                 / elems_per_byte;
         const auto reg_src_load
                 = is_dynamic_stride && k % 2 != 0 ? reg_src_load_1 : reg_src;
-        if (std::is_same<Vmm, Xbyak::Ymm>::value
-                && conf_->orig_wei_dt == data_type::f32
-                && one_of(conf_->wei_dt, data_type::bf16, data_type::f16)) {
+        if (std::is_same<Vmm, Xbyak::Ymm>::value && conf_->is_bf32) {
             const int nelems = nstl::min(ncolumns - n, (int)n_blk_step);
             load_f32_and_downcvt_ymm(Ymm(src_reg.getIdx()),
-                    Ymm(vmm_tmp.getIdx()), reg_src_load, offset, nelems,
-                    conf_->wei_dt);
+                    Ymm(vmm_tmp.getIdx()), reg_src_load, offset, nelems);
             return;
         }
         auto load_addr = maybe_EVEX_compress_addr(reg_src_load, offset);
@@ -5750,10 +5718,9 @@ void jit_brgemm_matmul_copy_b_transposed_t<Ymm>::copy_row_x_col(
 
         const bool is_tail = columns_tail > 0;
 
-        if (req_cvtps2xf16_ && conf_->orig_wei_dt == data_type::f32) {
+        if (is_bf32_) {
             load_f32_and_downcvt_ymm(vmm_src, tmp_vmm(1), reg_src,
-                    i * src_stride_, is_tail ? columns_tail : k_blk_step_,
-                    conf_->wei_dt);
+                    i * src_stride_, is_tail ? columns_tail : k_blk_step_);
         } else if (conf_->is_f32_with_int_wei) {
             const auto src_offset = (i * src_stride_) / src_elems_per_byte_;
             const auto addr = maybe_EVEX_compress_addr(reg_src, src_offset);
